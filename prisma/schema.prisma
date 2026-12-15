@@ -1,0 +1,526 @@
+// Prisma schema for whiskey-bailey-server.
+// Connection URLs live in prisma.config.ts (migrations) and
+// src/prisma/prisma.service.ts (runtime), both read from .env.
+//
+// The removed voice agents' tables still hold data in the database. They are
+// listed as external in prisma.config.ts, so Prisma leaves them alone.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Mirrors the Go server's users table (migrations 00001 + 00059).
+model User {
+  id                String    @id @default(dbgenerated("(gen_random_uuid())::text"))
+  email             String    @unique
+  oauthId           String    @unique @map("oauth_id")
+  username          String?
+  // An operator can block an account; setting this back to null unblocks it.
+  blockedAt         DateTime? @map("blocked_at") @db.Timestamptz
+  // The last order number handed out, so a deleted order's number is never
+  // reused. The first order is #1001.
+  lastOrderNumber   Int       @default(1000) @map("last_order_number")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  chatAgents        ChatAgent[]
+  phoneNumbers      PhoneNumber[]
+  chatConversations ChatConversation[]
+  knowledgeBases    KnowledgeBase[]
+  tools             Tool[]
+  orders            Order[]
+  orderPhotos       OrderPhoto[]
+
+  @@map("users")
+}
+
+// Mirrors the Go server's chat_agents table (migrations 00047–00060).
+// CHECK constraints can't be expressed in Prisma; they live in the migration SQL.
+model ChatAgent {
+  id                           String    @id @default(dbgenerated("(gen_random_uuid())::text"))
+  userId                       String    @map("user_id")
+  agentName                    String    @map("agent_name")
+  phoneNumberId                String?   @unique @map("phone_number_id")
+  // 'active' | 'inactive'; an active agent must have a phone number.
+  status                       String    @default("inactive")
+  // Chat agents are locked to Claude Haiku 5.5.
+  modelProvider                String    @default("anthropic") @map("model_provider")
+  modelName                    String    @default("claude-haiku-5-5") @map("model_name")
+  // 0.1 – 1.0
+  temperature                  Float     @default(0.3) @map("model_temperature")
+  systemPrompt                 String    @default("You are a helpful, friendly WhatsApp chat assistant.") @map("prompt_system_prompt")
+  // Orders are taken only when this is on AND the Take Order tool is attached.
+  orderEnabled                 Boolean   @default(false) @map("order_enabled")
+  // How the owner wants orders taken, added to the prompt while ordering is on.
+  orderInstructions            String    @default("") @map("order_instructions")
+  // A WhatsApp number told about each order the agent places or changes, sent
+  // from the agent's own number. Optional and stored as typed; "" = no one.
+  orderNotifyPhone             String    @default("") @map("order_notify_phone")
+  // Whether the agent answers voice messages (transcribed to text first) and
+  // reads the photos people send. Off: voice messages go unanswered and a
+  // photo is answered by its caption alone, as before these existed.
+  voiceMessagesEnabled         Boolean   @default(true) @map("voice_messages_enabled")
+  imagesEnabled                Boolean   @default(true) @map("images_enabled")
+  // Images & Files on/off: off, the agent sends none of the owner's uploaded
+  // files (src/agent-files). They stay uploaded.
+  filesEnabled                 Boolean   @default(true) @map("files_enabled")
+  shortReplies                 Boolean   @default(true) @map("short_replies")
+  // Agent Rules: the owner's own rules, sent to the model right after their
+  // prompt on every reply. '' = none. Nothing of ours is added (user rule).
+  agentRules                   String    @default("") @map("agent_rules")
+  // Agent Rules > "Turn the AI off when asked": the customer can ask in the
+  // chat for the AI to stop (turn_off_ai), and the owner can type "AI off" /
+  // "AI on" from the phone; either switches only that conversation
+  // (src/whatsapp/ai-off.ts). Off by default.
+  aiOffOnRequest               Boolean   @default(false) @map("ai_off_on_request")
+  // The owner's website, which the agent reads while it replies when
+  // websiteEnabled is on (src/website/website-reader.ts). Stored as typed.
+  websiteUrl                   String    @default("") @map("website_url")
+  websiteEnabled               Boolean   @default(false) @map("website_enabled")
+  // Human intervention: when a chat matches the description, the agent calls a
+  // person in (src/whatsapp/human-alert.ts): it messages the number, if there
+  // is one, from its own. On while enabled and the description is filled in.
+  // The number is optional and saved only once WhatsApp has said it has an
+  // account (E.164).
+  humanInterventionEnabled     Boolean   @default(false) @map("human_intervention_enabled")
+  humanInterventionDescription String    @default("") @map("human_intervention_description")
+  humanInterventionPhone       String    @default("") @map("human_intervention_phone")
+  // Whether a sent alert also turns the AI off for that customer
+  // (chat_conversations.ai_reply_enabled) and flags the chat red
+  // (needs_attention), so a person takes over. On by default.
+  humanInterventionPauseAi     Boolean   @default(true) @map("human_intervention_pause_ai")
+  // Unused: the human handover switch was removed the day it shipped
+  // (2026-11-03). Kept so instances still running that code don't fail
+  // mid-deploy; safe to drop in a later migration.
+  handoverEnabled              Boolean   @default(true) @map("handover_enabled")
+  createdAt                    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  user           User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  phoneNumber    PhoneNumber?             @relation(fields: [phoneNumberId], references: [id], onDelete: SetNull)
+  conversations  ChatConversation[]
+  tools          ChatAgentTool[]
+  knowledgeBases ChatAgentKnowledgeBase[]
+  orders         Order[]
+
+  @@unique([userId, agentName])
+  @@index([userId])
+  @@map("chat_agents")
+}
+
+// Mirrors the Go server's phone_numbers table: one linked WhatsApp number.
+model PhoneNumber {
+  id              String    @id @default(dbgenerated("(gen_random_uuid())::text"))
+  userId          String    @map("user_id")
+  // E.164, e.g. +15551234567. Filled in from WhatsApp once linked.
+  phoneNumber     String?   @map("phone_number")
+  label           String?
+  // The linked device's WhatsApp id, e.g. 15551234567:1@s.whatsapp.net
+  waJid           String?   @unique @map("wa_jid")
+  // 'pending_qr' | 'connected' | 'disconnected'
+  status          String    @default("pending_qr")
+  // The current QR code text while a QR login is waiting to be scanned.
+  qrCode          String?   @map("qr_code")
+  lastConnectedAt DateTime? @map("last_connected_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  user               User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  chatAgent          ChatAgent?
+  authValues         WhatsAppAuth[]
+  conversations      ChatConversation[]
+  aiGroups           AiGroup[]
+  followUp           ChatFollowUp?
+  followUpPhoneChats ChatFollowUpPhoneChat[]
+
+  @@unique([userId, phoneNumber])
+  @@index([userId])
+  @@map("phone_numbers")
+}
+
+// A WhatsApp group the owner switched the AI on in. No row means off, so every
+// group starts off. name is the group's name when it was switched on; the live
+// list comes from WhatsApp itself.
+model AiGroup {
+  phoneNumberId String   @map("phone_number_id")
+  groupJid      String   @map("group_jid")
+  name          String?
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  phoneNumber PhoneNumber @relation(fields: [phoneNumberId], references: [id], onDelete: Cascade)
+
+  @@id([phoneNumberId, groupJid])
+  @@map("ai_groups")
+}
+
+// Baileys auth state for one phone number: the "creds" row plus every signal
+// key, one row per entry (what useMultiFileAuthState would write as files).
+model WhatsAppAuth {
+  phoneNumberId String   @map("phone_number_id")
+  // "creds", or "<type>-<id>" for a signal key
+  key           String
+  // JSON encoded with Baileys' BufferJSON
+  value         String
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  phoneNumber PhoneNumber @relation(fields: [phoneNumberId], references: [id], onDelete: Cascade)
+
+  @@id([phoneNumberId, key])
+  @@map("whatsapp_auth")
+}
+
+// Mirrors the Go server's chat_conversations table (migration 00054): one
+// saved WhatsApp thread between a number and a contact. The thread belongs to
+// the number, not the agent; chatAgentId is whoever answered last. The unique
+// (phone_number_id, peer_jid) index is partial, so it lives in the migration
+// SQL, with the CHECKs and the trigger that keeps messageCount,
+// lastMessageRole and lastMessageAt in step with chat_messages.
+model ChatConversation {
+  id                String    @id @default(dbgenerated("(gen_random_uuid())::text"))
+  userId            String    @map("user_id")
+  phoneNumberId     String?   @map("phone_number_id")
+  chatAgentId       String?   @map("chat_agent_id")
+  // The contact's WhatsApp JID as the message arrived, often "<lid>@lid".
+  peerJid           String    @map("peer_jid")
+  // E.164 when known; an "@lid" peer may have none.
+  peerPhone         String?   @map("peer_phone")
+  peerName          String?   @map("peer_name")
+  // The number the thread was on once its phone_numbers row is deleted, so
+  // linking that number again can take the thread back.
+  formerPhoneNumber String?   @map("former_phone_number")
+  // 'open' | 'closed'
+  status            String    @default("open")
+  // Off: the agent stays quiet for this contact and a person answers.
+  aiReplyEnabled    Boolean   @default(true) @map("ai_reply_enabled")
+  // Unused and always false: the red "needs you" flag was removed on
+  // 2026-11-03 (its triggers are dropped). Kept so instances still running
+  // the old code don't fail mid-deploy; safe to drop in a later migration.
+  // Red "Human needed" flag: raised when the agent called a person and turned
+  // the AI off (human intervention); cleared when the AI goes back on.
+  needsAttention    Boolean   @default(false) @map("needs_attention")
+  messageCount      Int       @default(0) @map("message_count")
+  // 'user' | 'assistant'
+  lastMessageRole   String?   @map("last_message_role")
+  lastMessageAt     DateTime? @map("last_message_at") @db.Timestamptz
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  user            User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  phoneNumber     PhoneNumber?         @relation(fields: [phoneNumberId], references: [id], onDelete: SetNull)
+  chatAgent       ChatAgent?           @relation(fields: [chatAgentId], references: [id], onDelete: SetNull)
+  messages        ChatMessage[]
+  orders          Order[]
+  followUpResults ChatFollowUpResult[]
+
+  @@index([userId, lastMessageAt(sort: Desc)])
+  @@index([chatAgentId])
+  @@map("chat_conversations")
+}
+
+// One turn of a saved thread: role 'user' is the contact, 'assistant' is the
+// agent (or a person replying from the dashboard). Ordered by seq, since two
+// quick turns can share a createdAt.
+model ChatMessage {
+  id             String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  conversationId String   @map("conversation_id")
+  seq            Int
+  role           String
+  content        String
+  // The inbound WhatsApp message id, so a redelivery isn't saved twice.
+  waMessageId    String?  @map("wa_message_id")
+  // The chat agent on the number at the time: an agent only remembers its own
+  // messages. No foreign key, so a deleted agent's messages stay its own
+  // instead of becoming nobody's. NULL: from before this was recorded.
+  chatAgentId    String?  @map("chat_agent_id")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  conversation ChatConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, seq])
+  @@map("chat_messages")
+}
+
+model ChatFollowUp {
+  phoneNumberId String    @id @map("phone_number_id")
+  prompt        String
+  intervalHours Int       @map("interval_hours")
+  enabled       Boolean   @default(false)
+  revision      Int       @default(1)
+  nextRunAt     DateTime? @map("next_run_at") @db.Timestamptz
+  requestedAt   DateTime? @map("requested_at") @db.Timestamptz
+  leaseToken    String?   @map("lease_token")
+  leaseUntil    DateTime? @map("lease_until") @db.Timestamptz
+  lastRunAt     DateTime? @map("last_run_at") @db.Timestamptz
+  lastRunToken  String?   @map("last_run_token")
+  lastError     String?   @map("last_error")
+
+  phoneNumber PhoneNumber          @relation(fields: [phoneNumberId], references: [id], onDelete: Cascade)
+  results     ChatFollowUpResult[]
+
+  @@index([enabled, nextRunAt])
+  @@index([requestedAt])
+  @@map("chat_follow_ups")
+}
+
+model ChatFollowUpResult {
+  phoneNumberId    String   @map("phone_number_id")
+  conversationId   String   @map("conversation_id")
+  runToken         String   @map("run_token")
+  status           String
+  reason           String
+  message          String?
+  attemptedUserSeq Int?     @map("attempted_user_seq")
+  checkedAt        DateTime @default(now()) @map("checked_at") @db.Timestamptz
+
+  followUp     ChatFollowUp     @relation(fields: [phoneNumberId], references: [phoneNumberId], onDelete: Cascade)
+  conversation ChatConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@id([phoneNumberId, conversationId])
+  @@index([phoneNumberId, runToken, conversationId], map: "chat_follow_up_results_run_idx")
+  @@index([conversationId])
+  @@map("chat_follow_up_results")
+}
+
+// A 1:1 chat read from the phone's WhatsApp history, for follow-ups ONLY: never
+// on the Conversations page, never in the agent's reply memory (migration
+// 20261126000001). messages: [{ id, from_me, text, at }] oldest first, at most
+// the last 30. A follow-up is attempted once per customer message.
+model ChatFollowUpPhoneChat {
+  phoneNumberId       String    @map("phone_number_id")
+  peerJid             String    @map("peer_jid")
+  altJid              String?   @map("alt_jid")
+  peerName            String?   @map("peer_name")
+  peerPhone           String?   @map("peer_phone")
+  messages            Json      @default("[]")
+  lastMessageAt       DateTime  @map("last_message_at") @db.Timestamptz
+  lastCustomerAt      DateTime? @map("last_customer_at") @db.Timestamptz
+  importedAt          DateTime  @default(now()) @map("imported_at") @db.Timestamptz
+  runToken            String?   @map("run_token")
+  status              String?
+  reason              String?
+  message             String?
+  checkedAt           DateTime? @map("checked_at") @db.Timestamptz
+  attemptedCustomerAt DateTime? @map("attempted_customer_at") @db.Timestamptz
+
+  phoneNumber PhoneNumber @relation(fields: [phoneNumberId], references: [id], onDelete: Cascade)
+
+  @@id([phoneNumberId, peerJid])
+  @@index([phoneNumberId, runToken, peerJid], map: "chat_follow_up_phone_chats_run_idx")
+  @@map("chat_follow_up_phone_chats")
+}
+
+// Mirrors the Go server's knowledge_bases table (migrations 00031–00032). The
+// sources' embeddings live in Pinecone under pineconeNamespace: the owner's
+// 'user_<user id>' for every knowledge base created since 2026-11-11 (records
+// prefixed '<id>/'), 'kb_' + the id without dashes for older ones. Status follows indexing:
+// 'in_progress' | 'complete' | 'error' | 'refreshing_in_progress'. The name
+// length, chunk-size bounds and min <= max are CHECKs in the migration SQL.
+model KnowledgeBase {
+  id                String    @id @default(dbgenerated("(gen_random_uuid())::text"))
+  userId            String    @map("user_id")
+  name              String    @map("knowledge_base_name")
+  status            String    @default("in_progress")
+  enableAutoRefresh Boolean   @default(false) @map("enable_auto_refresh")
+  lastRefreshedAt   DateTime? @map("last_refreshed_at") @db.Timestamptz
+  maxChunkSize      Int       @default(2000) @map("max_chunk_size")
+  minChunkSize      Int       @default(400) @map("min_chunk_size")
+  pineconeNamespace String?   @map("pinecone_namespace")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  user        User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sources     KnowledgeBaseSource[]
+  attachments ChatAgentKnowledgeBase[]
+
+  @@unique([userId, name])
+  @@index([userId])
+  @@map("knowledge_bases")
+}
+
+// Which knowledge bases a chat agent answers from. Deleting either side removes
+// the row. createdAt is the attachment order.
+model ChatAgentKnowledgeBase {
+  chatAgentId     String   @map("chat_agent_id")
+  knowledgeBaseId String   @map("knowledge_base_id")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  chatAgent     ChatAgent     @relation(fields: [chatAgentId], references: [id], onDelete: Cascade)
+  knowledgeBase KnowledgeBase @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+
+  @@id([chatAgentId, knowledgeBaseId])
+  @@index([knowledgeBaseId])
+  @@map("chat_agent_knowledge_bases")
+}
+
+// Mirrors the Go server's knowledge_base_sources table (migrations 00033–00035).
+// The title is the source's Pinecone record id, hence unique per knowledge
+// base; chunkCount is how many vectors it wrote, so the ids can be rebuilt
+// from the row. content is kept to re-chunk later and is never returned.
+model KnowledgeBaseSource {
+  id              String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  knowledgeBaseId String   @map("knowledge_base_id")
+  // 'text' | 'file'
+  type            String   @default("text")
+  title           String
+  content         String
+  chunkCount      Int      @default(0) @map("chunk_count")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  knowledgeBase KnowledgeBase @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+
+  @@unique([knowledgeBaseId, title])
+  @@index([knowledgeBaseId, createdAt])
+  @@map("knowledge_base_sources")
+}
+
+// Mirrors the Go server's tools table (migrations 00042 + 00053): an action a
+// chat agent can take mid-conversation, 'api_request' | 'send_text' (chat
+// only). The settings for the type live in config as one JSON block, replaced
+// wholesale on update. The name pattern, type and description length are
+// CHECKs in the migration SQL. Every account also has one built-in 'order'
+// tool, Take Order, added by a trigger on users (migration 20261031000003).
+model Tool {
+  id          String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  userId      String   @map("user_id")
+  type        String
+  // The function name the model calls; a built-in tool's is its display name.
+  name        String   @map("tool_name")
+  description String
+  config      Json     @default("{}")
+  // Built in: can't be edited or deleted, and has a stable key. Take Order's
+  // config is its { fields }, absent until the owner changes the default list.
+  isSystem    Boolean  @default(false) @map("is_system")
+  key         String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  user        User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attachments ChatAgentTool[]
+
+  @@unique([userId, name])
+  @@unique([userId, key])
+  @@index([userId])
+  @@map("tools")
+}
+
+// Which tools a chat agent offers. A tool is shared, so one definition can be
+// attached to any number of chat agents; deleting either side removes the
+// row. createdAt is the attachment order.
+model ChatAgentTool {
+  chatAgentId String   @map("chat_agent_id")
+  toolId      String   @map("tool_id")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  chatAgent ChatAgent @relation(fields: [chatAgentId], references: [id], onDelete: Cascade)
+  tool      Tool      @relation(fields: [toolId], references: [id], onDelete: Cascade)
+
+  @@id([chatAgentId, toolId])
+  @@index([toolId])
+  @@map("chat_agent_tools")
+}
+
+// An order an agent took from a customer. It outlives the agent and the
+// thread it came from, so both links clear rather than cascade. status and
+// channel are CHECKs in the migration SQL.
+model Order {
+  id              String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  userId          String   @map("user_id")
+  agentId         String?  @map("agent_id")
+  conversationId  String?  @map("conversation_id")
+  // Counts up per account from users.last_order_number.
+  orderNumber     Int      @map("order_number")
+  customerName    String   @map("customer_name")
+  // E.164
+  phone           String
+  email           String?
+  description     String
+  // [{ name, quantity?, note? }]
+  items           Json     @default("[]")
+  deliveryAddress String?  @map("delivery_address")
+  // [{ key, label, value }]: the fields the owner added to Take Order
+  customFields    Json     @default("[]") @map("custom_fields")
+  // 'new' | 'confirmed' | 'processing' | 'completed' | 'cancelled'
+  status          String   @default("new")
+  // 'chat'; 'voice' is only on orders from before voice agents were removed
+  channel         String   @default("chat")
+  internalNote    String?  @map("internal_note")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agent        ChatAgent?        @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  conversation ChatConversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  photos       OrderPhoto[]
+
+  @@unique([userId, orderNumber])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, status])
+  @@index([conversationId, createdAt])
+  @@map("orders")
+}
+
+// Photos a customer sent in a chat whose agent takes orders (Take Order with
+// photos), attached to that chat's order; orderId stays null until one takes
+// them. Keyed by the chat (number + peer), since a customer's first photo can
+// arrive before the conversation row exists.
+model OrderPhoto {
+  id            String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  userId        String   @map("user_id")
+  agentId       String?  @map("agent_id")
+  phoneNumberId String   @map("phone_number_id")
+  peerJid       String   @map("peer_jid")
+  orderId       String?  @map("order_id")
+  mimeType      String   @map("mime_type")
+  sizeBytes     Int      @map("size_bytes")
+  data          Bytes
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  order Order? @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([userId, phoneNumberId, peerJid, createdAt], map: "order_photos_chat_idx")
+  @@index([orderId], map: "order_photos_order_idx")
+  @@map("order_photos")
+}
+
+// Website visitors for the public /status page: one row per visitor per
+// Bangladesh day. visitor_hash is made by the website from the day, IP and
+// browser; neither is stored.
+model SiteVisit {
+  day         DateTime @db.Date
+  visitorHash String   @map("visitor_hash")
+  // ISO 3166-1 alpha-2; null when unknown
+  country     String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@id([day, visitorHash])
+  @@map("site_visits")
+}
+
+// Images and documents agents send (src/agent-files, which queries it with
+// plain pg). No relations on purpose: see the migration.
+model AgentFile {
+  id          String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  userId      String   @map("user_id")
+  chatAgentId String   @map("chat_agent_id")
+  fileName    String   @map("file_name")
+  mimeType    String   @map("mime_type")
+  sizeBytes   Int      @map("size_bytes")
+  description String
+  data        Bytes
+  // Shared by the images of one set (Images & Files > Multiple), sent together
+  // under one note. NULL for a single file.
+  groupId     String?  @map("group_id")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([chatAgentId, createdAt], map: "agent_files_agent_idx")
+  @@index([userId], map: "agent_files_user_idx")
+  @@map("agent_files")
+}
